@@ -1,0 +1,10 @@
+blockchain/
+tools/
+.env
+venv/
+__pycache__/
+*.pyc
+.git
+.env.operator
+backups/
+.env.backup

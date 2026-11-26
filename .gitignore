@@ -1,0 +1,14 @@
+*venv
+*.env
+blockchain/**/.env
+blockchain/**/wallets.toml
+__pycache__/
+*.pyc
+
+# Operator wallet key (mnemonic) - never commit
+.env.operator
+
+# OPS-02: local database copies and backup storage keys - never commit
+backups/
+.env.backup
+*.key

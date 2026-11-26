@@ -1,0 +1,179 @@
+# Container names are not hard-coded (container_name): Compose names them <project>-<service>-1, so two
+# environments can live on one machine (`docker compose -p <name>`) without interfering. The project name is the folder
+# name by default, or COMPOSE_PROJECT_NAME from .env; the database volume name depends on it (<project>_pgdata) - do NOT
+# set `name:` in this file and do not change the project name, otherwise Compose creates a new empty database (the old
+# one stays in the old volume).
+#
+# Database password - POSTGRES_PASSWORD in .env (default postgres - dev only; on prod with the password postgres
+# the services refuse to start, app/startup_guard.py). The password is set once when the database volume is created:
+# changing the value in .env later does not change the password in the DB (ALTER USER postgres PASSWORD '...').
+# Latin letters and digits only: it goes into a URL.
+# Profiles: dev - ngrok (laptop), prod - Caddy with HTTPS (VPS); chosen with the COMPOSE_PROFILES line in .env.
+
+# Docker logs without a size limit eventually fill the whole disk
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+services:
+  db:
+    image: postgres:15.19-alpine3.24
+    restart: always
+    logging: *default-logging
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ambershell
+    # SEC-12: the database port is only for this machine (127.0.0.1), not reachable from outside (network, internet)
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    # "The database is ready to accept queries" - not just "the container is running".
+    # The backend waits for this, otherwise startup migrations would fail on a Postgres that has not woken up yet.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d ambershell"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+
+  backend:
+    build: .
+    restart: always
+    logging: *default-logging
+    # SEC-12: also only for this machine: from outside the backend is reachable via ngrok (dev) or a reverse proxy with HTTPS (VPS)
+    ports:
+      - "127.0.0.1:8000:8000"
+    env_file:
+      - .env
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://postgres:${POSTGRES_PASSWORD:-postgres}@db:5432/ambershell
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # Operator worker: executes operations from chain_operations - escrow deploy, cancel, payout, refund.
+  # The same image as the backend, but ONLY this service gets .env.operator with the mnemonic - the web backend never sees the key.
+  # Always running alongside the rest; needed on mainnet too (there the key comes from a secrets store).
+  # One-off dev commands: docker compose run --rm operator python -m app.chain.escrow_cli ...
+  operator:
+    build: .
+    restart: always
+    logging: *default-logging
+    env_file:
+      - .env
+      - .env.operator
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://postgres:${POSTGRES_PASSWORD:-postgres}@db:5432/ambershell
+      - SQL_ECHO=0
+    # Not the image CMD (it runs migrations and the web server): migrations are done by backend, here - only the worker
+    command: ["python", "-m", "app.worker"]
+    depends_on:
+      db:
+        condition: service_healthy
+      backend:
+        condition: service_started
+
+  # Watcher: reads escrows and reflects deposits and mismatches in the database. WITHOUT a key - read only.
+  # A separate service: it can be stopped without touching the worker and the site; its crash does not take down the web API.
+  watcher:
+    build: .
+    restart: always
+    logging: *default-logging
+    env_file:
+      - .env
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://postgres:${POSTGRES_PASSWORD:-postgres}@db:5432/ambershell
+      - SQL_ECHO=0
+    command: ["python", "-m", "app.watcher"]
+    depends_on:
+      db:
+        condition: service_healthy
+      backend:
+        condition: service_started
+
+  # Database backups (OPS-02): a snapshot every BACKUP_EVERY_HOURS -> check -> encryption with the age public key -> copy
+  # to the cloud (rclone) -> report in system_state (the web API checks the copies are fresh - backup_stale incident in Control).
+  # It has neither the bot token nor the operator key: only database access, the public key and (from .env.backup) storage keys.
+  # One-off: docker compose run --rm backup backup.sh --once   (snapshot now)
+  #          docker compose run --rm -v <key folder>:/key:ro backup restore.sh latest   (test restore)
+  backup:
+    build:
+      context: ./tools/backup
+    image: ambershell-backup:15.19
+    restart: always
+    logging: *default-logging
+    environment:
+      - PGHOST=db
+      - PGUSER=postgres
+      - PGPASSWORD=${POSTGRES_PASSWORD:-postgres}
+      - PGDATABASE=ambershell
+      - ENV=${ENV:-prod}
+      - BACKUP_AGE_RECIPIENT=${BACKUP_AGE_RECIPIENT:-}
+      - BACKUP_EVERY_HOURS=${BACKUP_EVERY_HOURS:-6}
+      - BACKUP_KEEP_LOCAL=${BACKUP_KEEP_LOCAL:-28}
+      - BACKUP_RCLONE_REMOTE=${BACKUP_RCLONE_REMOTE:-}
+      - BACKUP_KEEP_REMOTE_DAYS=${BACKUP_KEEP_REMOTE_DAYS:-30}
+    # Cloud storage keys (RCLONE_CONFIG_OFFSITE_*) - a separate file, only this service sees it
+    env_file:
+      - path: .env.backup
+        required: false
+    volumes:
+      # Local copies. On a VPS - preferably a separate disk; the off-site copy is the cloud (BACKUP_RCLONE_REMOTE)
+      - ${BACKUP_DIR:-./backups}:/backups
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # ngrok tunnel - only for the dev environment on a laptop. There is none on the VPS (prod): it has its own domain and HTTPS.
+  # The dev profile is enabled with the line COMPOSE_PROFILES=dev in the .env next to this file - then `docker compose up -d`
+  # starts ngrok too. Domain - from NGROK_DOMAIN.
+  ngrok:
+    image: ngrok/ngrok:latest
+    profiles: ["dev"]
+    command: http --url=${NGROK_DOMAIN:-} backend:8000
+    environment:
+      - NGROK_AUTHTOKEN=${NGROK_AUTHTOKEN}
+    depends_on:
+      - backend
+    restart: unless-stopped
+    logging: *default-logging
+
+  # Reverse proxy with HTTPS - prod on a VPS only (COMPOSE_PROFILES=prod in .env). Caddy obtains and renews
+  # a Let's Encrypt certificate for API_DOMAIN itself (the domain DNS must point to this server, ports 80 and 443 open)
+  # and proxies requests and the WebSocket /ws to backend. Settings - tools/caddy/Caddyfile.
+  caddy:
+    image: caddy:2.11.9-alpine
+    profiles: ["prod"]
+    restart: always
+    logging: *default-logging
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      - API_DOMAIN=${API_DOMAIN:-}
+    volumes:
+      - ./tools/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - backend
+
+  acton:
+    build:
+      context: ./tools/acton
+    image: ambershell-acton:1.2.1
+    profiles: ["tools"]
+    working_dir: /workspace
+    volumes:
+      - ./blockchain:/workspace
+    stdin_open: true
+    tty: true
+
+volumes:
+  pgdata:
+  caddy_data:     # Caddy certificates: do not delete, otherwise it will request them from Let's Encrypt again (there are rate limits)
+  caddy_config:

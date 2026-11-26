@@ -1,0 +1,43 @@
+[package]
+name = "escrow"
+description = "AmberShell escrow"
+version = "0.1.0"
+license = "MIT"
+
+[toolchain]
+acton = "1.2.1"
+
+# Escrow contract: one per deal
+[contracts.Escrow]
+display-name = "Escrow"
+src = "contracts/Escrow.tolk"
+depends = []
+
+# A copy of the jetton from ../test-usdt (JettonMinter, JettonWallet and their files in contracts/).
+# Needed ONLY in tests: this is the "test money" the escrow is tested with.
+# The escrow does not depend on the jetton code: it asks the minter for the address of its jetton wallet (TEP-89).
+[contracts.JettonMinter]
+display-name = "JettonMinter"
+src = "contracts/JettonMinter.tolk"
+depends = ["JettonWallet"]
+
+[contracts.JettonWallet]
+display-name = "JettonWallet"
+src = "contracts/JettonWallet.tolk"
+depends = []
+
+[test]
+
+[fmt]
+width = 100
+ignore = []
+
+[import-mappings]
+acton = ".acton"
+contracts = "contracts"
+gen = "gen"
+tests = "tests"
+wrappers = "wrappers"
+
+# Check full Acton.toml reference and all available keys:
+# https://ton-blockchain.github.io/acton/docs/acton-toml

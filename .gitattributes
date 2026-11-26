@@ -1,0 +1,3 @@
+# Scripts for Linux containers always use LF. With core.autocrlf=true on Windows git would check them out with CRLF,
+# and `sh` in the container would fail on "\r" (tools/backup/*.sh).
+*.sh text eol=lf

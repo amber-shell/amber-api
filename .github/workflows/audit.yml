@@ -1,0 +1,28 @@
+# SEC-09: known vulnerabilities in pinned dependencies - on every push and pull request and weekly
+# (a vulnerability can be found in a package we have not touched for a long time). Installs nothing from the packages:
+# pip-audit checks exactly the pinned versions from requirements.txt.
+# A finding turns the job red; updates go in a separate commit and only to a version older than 14 days.
+name: dependency audit
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "0 6 * * 1"   # Monday 06:00 UTC
+
+permissions:
+  contents: read
+
+jobs:
+  pip:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: install pip-audit
+        run: python -m pip install pip-audit==2.10.1
+      - name: pip-audit
+        # --no-deps --disable-pip: check exactly the pinned versions, install nothing
+        run: pip-audit --requirement requirements.txt --no-deps --disable-pip
